@@ -1,0 +1,53 @@
+{
+  "name": "browser-context-bridge-broker",
+  "version": "0.1.4",
+  "description": "Local singleton broker for Browser Context Bridge cookie, storage, and request command forwarding.",
+  "type": "module",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "browser-context-bridge-broker": "dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "import": "./dist/core.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "import": "./dist/client.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol.d.ts",
+      "import": "./dist/protocol.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "tsconfig.json"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
+  "engines": {
+    "bun": ">=1.0.0"
+  },
+  "scripts": {
+    "build": "rm -rf dist && bunx tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "test": "bun test --timeout 30000",
+    "check:types": "bunx tsc -p tsconfig.json --noEmit",
+    "check": "bun run test && bun run check:types && bun run build"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  }
+}

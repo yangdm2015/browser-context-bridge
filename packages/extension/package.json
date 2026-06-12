@@ -1,0 +1,21 @@
+{
+  "name": "browser-context-bridge-extension",
+  "version": "0.4.4",
+  "private": true,
+  "description": "Minimal Chrome extension bridge for browser context and opt-in request hooks",
+  "type": "module",
+  "scripts": {
+    "build": "rm -rf dist && mkdir -p dist && cp -R src/. dist/",
+    "test": "node --test test/*.test.mjs",
+    "check": "npm test && npm run build",
+    "prepack": "npm run build"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "ISC"
+}

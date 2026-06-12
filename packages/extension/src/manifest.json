@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "Browser Context Bridge",
+  "version": "0.4.4",
+  "description": "Minimal browser context bridge for local agents with opt-in request hooks",
+  "permissions": [
+    "alarms",
+    "cookies",
+    "scripting",
+    "storage",
+    "tabs",
+    "webRequest"
+  ],
+  "externally_connectable": {
+    "matches": [
+      "http://127.0.0.1:*/*",
+      "http://localhost:*/*"
+    ],
+    "ids": [
+      "*"
+    ]
+  },
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Browser Context Bridge",
+    "default_popup": "popup.html"
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  }
+}

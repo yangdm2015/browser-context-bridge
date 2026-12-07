@@ -37,7 +37,7 @@ async function initializeBridgeSettingsForInstall(storage, details, legacyRelayU
   ]);
   const hasExplicitBridgeSetting = typeof stored[BRIDGE_SETTINGS_KEYS.localBridgeEnabled] === "boolean";
   if (hasExplicitBridgeSetting) return readBridgeSettings(storage);
-  const localBridgeEnabled = details?.reason === "update";
+  const localBridgeEnabled = details?.reason === "install" || details?.reason === "update";
   const relayUrl = typeof stored[BRIDGE_SETTINGS_KEYS.relayUrl] === "string" && stored[BRIDGE_SETTINGS_KEYS.relayUrl]
     ? stored[BRIDGE_SETTINGS_KEYS.relayUrl]
     : localBridgeEnabled ? legacyRelayUrl : "";

@@ -1,6 +1,6 @@
 const MAX_BODY_ITEMS = 80;
 const MAX_KEY_LENGTH = 120;
-const MAX_HINT_LENGTH = 160;
+const DEFAULT_MAX_HINT_VALUE_BYTES = 10 * 1024;
 const SENSITIVE_KEY_RE = /(token|cookie|secret|password|passwd|authorization|auth|credential|session|csrf|prompt|content|message|markdown|code)/i;
 
 export function extractRequestBodyShape(requestBody) {
@@ -14,17 +14,18 @@ export function extractRequestBodyShape(requestBody) {
   return [...items.values()].sort((a, b) => a.path.localeCompare(b.path)).slice(0, MAX_BODY_ITEMS);
 }
 
-export function extractSafeRequestHints(requestBody, safeHintKeys = []) {
+export function extractSafeRequestHints(requestBody, safeHintKeys = [], options = {}) {
   const allowed = new Set((Array.isArray(safeHintKeys) ? safeHintKeys : [])
     .map((key) => sanitizeKey(key))
     .filter((key) => key && !isSensitiveKey(key)));
   if (allowed.size === 0) return {};
+  const maxValueBytes = normalizeMaxValueBytes(options.maxValueBytes);
   const hints = {};
   const visit = (path, value) => {
     const key = sanitizeKey(path);
     const leaf = sanitizeKey(key.split(".").pop()?.replace(/\[\]$/, ""));
     if (!key || (!allowed.has(key) && !allowed.has(leaf)) || isSensitiveKey(key)) return;
-    const hint = safeHintValue(value);
+    const hint = safeHintValue(value, maxValueBytes);
     if (hint !== undefined) hints[key] = hint;
   };
   addFormDataHints(requestBody?.formData, visit);
@@ -57,6 +58,7 @@ function collectJson(value, prefix, visitor, depth) {
   if (depth > 3 || value == null) return;
   if (prefix) visitor.onValue(prefix, value);
   if (Array.isArray(value)) {
+    if (value.every(isSafeHintPrimitive)) return;
     const nextPrefix = prefix ? `${prefix}[]` : "[]";
     for (const item of value.slice(0, 3)) collectJson(item, nextPrefix, visitor, depth + 1);
     return;
@@ -81,14 +83,40 @@ function addShape(items, rawPath, value) {
   });
 }
 
-function safeHintValue(value) {
+function safeHintValue(value, maxValueBytes) {
   if (value == null) return undefined;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (Array.isArray(value)) {
+    const items = value.map(safeHintArrayItem);
+    if (!items.length || items.some((item) => item === undefined)) return undefined;
+    return byteLength(JSON.stringify(items)) <= maxValueBytes ? items : undefined;
+  }
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  if (!text || byteLength(text) > maxValueBytes) return undefined;
+  return text;
+}
+
+function safeHintArrayItem(value) {
   if (typeof value === "boolean") return value;
   if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
   if (typeof value !== "string") return undefined;
   const text = value.trim();
-  if (!text || text.length > MAX_HINT_LENGTH) return undefined;
-  return text;
+  return text ? text : undefined;
+}
+
+function isSafeHintPrimitive(value) {
+  return value == null || ["string", "number", "boolean"].includes(typeof value);
+}
+
+function normalizeMaxValueBytes(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? Math.trunc(number) : DEFAULT_MAX_HINT_VALUE_BYTES;
+}
+
+function byteLength(value) {
+  return new TextEncoder().encode(String(value)).byteLength;
 }
 
 function valueType(value) {

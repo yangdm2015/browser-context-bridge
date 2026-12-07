@@ -1,11 +1,26 @@
 #!/usr/bin/env bun
 import { DEFAULT_BROKER_PORT, startBroker } from './index.js';
+import { resolvePairingToken } from './pairing-token-store.js';
 
 const port = readNumberArg('--port') ?? DEFAULT_BROKER_PORT;
 const token = readStringArg('--token') || process.env.BROWSER_CONTEXT_BRIDGE_BROKER_TOKEN || '';
-const strictPairing = hasArg('--strict-pairing') || process.env.BROWSER_CONTEXT_BRIDGE_STRICT_PAIRING === '1';
+const pairingToken = await resolvePairingToken({
+  explicitToken: readStringArg('--pairing-token'),
+  tokenFile: readStringArg('--pairing-token-file'),
+});
+const strictPairing = hasArg('--strict-pairing')
+  || process.env.BROWSER_CONTEXT_BRIDGE_STRICT_PAIRING === '1'
+  || !(
+    hasArg('--allow-legacy-pairing')
+    || process.env.BROWSER_CONTEXT_BRIDGE_ALLOW_LEGACY_PAIRING === '1'
+  );
 
-const broker = await startBroker({ port, token, allowLegacyExtensionPairing: !strictPairing });
+const broker = await startBroker({
+  port,
+  token,
+  pairingToken,
+  allowLegacyExtensionPairing: !strictPairing,
+});
 process.stdout.write(JSON.stringify({
   ok: true,
   service: 'browser-context-bridge-broker',

@@ -1,6 +1,6 @@
 {
   "name": "browser-context-bridge-broker",
-  "version": "0.1.4",
+  "version": "0.1.7",
   "description": "Local singleton broker for Browser Context Bridge cookie, storage, and request command forwarding.",
   "type": "module",
   "types": "dist/index.d.ts",

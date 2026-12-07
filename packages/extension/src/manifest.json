@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Browser Context Bridge",
-  "version": "0.4.4",
-  "description": "Minimal browser context bridge for local agents with opt-in request hooks",
+  "version": "0.4.10",
+  "description": "Minimal browser context bridge for local agents with opt-in request and action hooks",
   "permissions": [
     "alarms",
     "cookies",
@@ -22,6 +22,37 @@
   },
   "host_permissions": [
     "<all_urls>"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "requestObserverBridge.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "requestObserverMain.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "actionObserver.js"
+      ],
+      "run_at": "document_idle"
+    }
   ],
   "background": {
     "service_worker": "background.js",

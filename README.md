@@ -37,10 +37,10 @@ Browser Context Bridge 反过来做：
 
 | 组件 | 版本 |
 | --- | --- |
-| Chrome 扩展 | `0.4.4` |
-| Broker npm 包 | `browser-context-bridge-broker@0.1.4` |
+| Chrome 扩展 | `0.4.8` |
+| Broker npm 包 | `browser-context-bridge-broker@0.1.7` |
 
-扩展通过本机 connect page 连接用户级 Broker。Broker 会生成 pairing token，扩展收到带 token 的本地 WebSocket URL 后才连接：
+扩展通过本机 connect page 连接用户级 Broker。Broker CLI 默认持久化 pairing token，扩展收到带 token 的本地 WebSocket URL 后才连接：
 
 ```text
 ws://127.0.0.1:37181/extension?pairingToken=...
@@ -65,22 +65,18 @@ Agent 不直接连接 Chrome。它连接本机 Broker，Broker 把允许的命�
 
 ## 发布兼容策略
 
-Chrome Web Store 审核期间，Broker 默认处于过渡兼容模式：它接受新扩展的 paired URL，也接受老扩展 `0.4.3` 的无 token `/extension` 连接。这样可以先发布 Broker 和上层 Agent runtime，不必等待扩展审核完成。
+Broker 现在默认就是 strict pairing：只接受带 `pairingToken` 的新扩展连接。
 
-推荐发布顺序：
-
-1. 先发布 Broker npm 包和上层 runtime。老扩展仍可连接新 Broker。
-2. 等 Chrome Web Store 审核通过后发布扩展。
-3. 确认主要用户已更新到新扩展后，再用 strict pairing 关闭老入口：
+如果确实需要给旧扩展留过渡窗口，必须显式打开 legacy 兼容：
 
 ```bash
-BROWSER_CONTEXT_BRIDGE_STRICT_PAIRING=1 bunx browser-context-bridge-broker
+BROWSER_CONTEXT_BRIDGE_ALLOW_LEGACY_PAIRING=1 bunx browser-context-bridge-broker
 ```
 
 也可以用 CLI 参数：
 
 ```bash
-bunx browser-context-bridge-broker --strict-pairing
+bunx browser-context-bridge-broker --allow-legacy-pairing
 ```
 
 ## Agent 接入方式
@@ -142,7 +138,7 @@ Agent runtime 的推荐实践：
 ## 设计限制
 
 - 固定主机和端口：共享 Broker 端点是 `127.0.0.1:37181`。
-- 固定扩展 WebSocket 路径：新扩展连接 `ws://127.0.0.1:37181/extension?pairingToken=...`，token 由当前 Broker pairing endpoint 下发。过渡兼容期内，Broker 默认也接受老扩展的无 token `/extension` 连接。
+- 固定扩展 WebSocket 路径：新扩展连接 `ws://127.0.0.1:37181/extension?pairingToken=...`，token 由当前 Broker pairing endpoint 下发。只有显式打开 legacy 兼容时，Broker 才接受老扩展的无 token `/extension` 连接。
 - 每个 OS 用户共享一个 Broker：本机 Agent runtime 应复用同一个 Broker，不要为每个任务或每个 Agent 启动独立 relay。
 - 不会自动安装 daemon：Broker 必须手动启动、由 Agent 托管，或由 OS 服务管理器托管。
 - 只面向 localhost：Broker 设计用于 loopback 访问，不面向局域网或云端暴露。
@@ -314,8 +310,8 @@ Current compatible versions:
 
 | Component | Version |
 | --- | --- |
-| Chrome extension | `0.4.4` |
-| Broker npm package | `browser-context-bridge-broker@0.1.4` |
+| Chrome extension | `0.4.8` |
+| Broker npm package | `browser-context-bridge-broker@0.1.7` |
 
 The extension always connects to the per-user local broker at
 `ws://127.0.0.1:37181/extension`. Local agents talk to the broker over HTTP on
@@ -363,6 +359,12 @@ HTTP callers must also send `Authorization: Bearer <token>`.
 The broker is a long-running local process, but this package does not install an
 OS background service by itself. Installing the Chrome extension alone also does
 not start the broker.
+
+The broker CLI persists the extension pairing token in the user's profile by
+default, so restarting or upgrading the broker does not invalidate an already
+connected extension. Override the token with `--pairing-token` or
+`BROWSER_CONTEXT_BRIDGE_PAIRING_TOKEN`; override the token file with
+`--pairing-token-file` or `BROWSER_CONTEXT_BRIDGE_PAIRING_TOKEN_FILE`.
 
 There are three practical ways to run it:
 
@@ -415,7 +417,7 @@ Best practice for agent runtimes:
   `BROWSER_CONTEXT_BRIDGE_BROKER_TOKEN`, every local agent client must use the
   same token.
 - Extension required: if the Chrome extension is not installed, enabled in the
-  popup, and paired or legacy-connected with the current broker, broker
+  popup, and paired or legacy-connected with the local broker, broker
   commands fail with a not-connected error.
 
 ## Local Safety Gates
@@ -427,7 +429,7 @@ The browser-side bridge has two explicit gates:
    or record request summaries. Updates from pre-toggle versions keep the
    bridge legacy-enabled during the rollout window to avoid breaking existing
    local runtimes.
-2. The broker supports extension WebSockets that include the current pairing
+2. The broker supports extension WebSockets that include the persisted pairing
    token from `GET /api/browser-context-bridge/pairing`. If the broker is
    started with a bearer token, the pairing endpoint also requires
    `Authorization: Bearer <token>`.

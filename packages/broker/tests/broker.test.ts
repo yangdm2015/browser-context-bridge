@@ -43,7 +43,12 @@ async function connectMockExtension(
   const socket = new WebSocket(`ws://127.0.0.1:${broker.port}/extension?pairingToken=test-pairing-token`);
   socket.addEventListener('message', (event) => {
     const message = JSON.parse(String(event.data));
-    socket.send(JSON.stringify({ id: message.id, result: onCommand(message) }));
+    const result = onCommand(message);
+    if (result instanceof Error) {
+      socket.send(JSON.stringify({ id: message.id, error: result.message }));
+    } else {
+      socket.send(JSON.stringify({ id: message.id, result }));
+    }
   });
   await new Promise<void>((resolve, reject) => {
     socket.addEventListener('open', () => resolve(), { once: true });
@@ -67,7 +72,7 @@ describe('Browser Context Bridge broker protocol', () => {
       ok: true,
       service: 'browser-context-bridge-broker',
       protocolVersion: 1,
-      brokerVersion: '0.1.4',
+      brokerVersion: '0.1.7',
       capabilities: [
         'browserContext.cookies.getAll',
         'browserContext.cookies.getAllByLabel',
@@ -75,12 +80,14 @@ describe('Browser Context Bridge broker protocol', () => {
         'browserContext.requests.configure',
         'browserContext.requests.getRecent',
         'browserContext.requests.prune',
+        'browserContext.actions.configure',
+        'browserContext.actions.getRecent',
       ],
       host: '127.0.0.1',
       port: broker.port,
-      pairingRequired: false,
+      pairingRequired: true,
       pairingSupported: true,
-      legacyExtensionAccepted: true,
+      legacyExtensionAccepted: false,
       extensionConnected: false,
     });
   });
@@ -97,8 +104,16 @@ describe('Browser Context Bridge broker protocol', () => {
     expect(json.relayUrl).toBe(`ws://127.0.0.1:${broker.port}/extension?pairingToken=test-pairing-token`);
   });
 
-  test('accepts legacy extension WebSocket requests during the rollout window', async () => {
+  test('rejects legacy extension WebSocket requests by default', async () => {
     const broker = await startTestBroker();
+    const response = await fetch(url(broker.port, '/extension'));
+
+    expect(response.status).toBe(401);
+    expect(await response.text()).toBe('Unauthorized extension pairing');
+  });
+
+  test('accepts legacy extension WebSocket requests when explicitly enabled', async () => {
+    const broker = await startTestBroker({ allowLegacyExtensionPairing: true });
     const socket = new WebSocket(`ws://127.0.0.1:${broker.port}/extension`);
     await new Promise<void>((resolve, reject) => {
       socket.addEventListener('open', () => resolve(), { once: true });
@@ -109,14 +124,6 @@ describe('Browser Context Bridge broker protocol', () => {
     socket.close();
 
     expect(json.extensionConnected).toBe(true);
-  });
-
-  test('rejects extension WebSocket requests without the pairing token in strict mode', async () => {
-    const broker = await startTestBroker({ allowLegacyExtensionPairing: false });
-    const response = await fetch(url(broker.port, '/extension'));
-
-    expect(response.status).toBe(401);
-    expect(await response.text()).toBe('Unauthorized extension pairing');
   });
 
   test('rejects extension WebSocket requests with an invalid pairing token', async () => {
@@ -201,6 +208,100 @@ describe('Browser Context Bridge broker protocol', () => {
     expect(json.result).toEqual([
       { name: 'sid', value: 'sample-session', domain: '.example.com', path: '/', httpOnly: true },
     ]);
+  });
+
+  test('routes commands to a compatible extension when another extension connects first', async () => {
+    const broker = await startTestBroker();
+    const unsupported = await connectMockExtension(broker, (message) => {
+      if (message.method === 'extension.initialized') {
+        return { extensionVersion: '0.30.1' };
+      }
+      if (message.method === 'browserContext.cookies.getAll') {
+        return new Error('Unsupported BA borrow command: browserContext.cookies.getAll');
+      }
+      return null;
+    });
+    const compatible = await connectMockExtension(broker, (message) => {
+      if (message.method === 'extension.initialized') {
+        return { product: 'Browser Context Bridge', extensionVersion: '0.4.4' };
+      }
+      if (message.method === 'browserContext.cookies.getAll') {
+        return [{ name: 'sid', value: 'sample-session', domain: '.example.com', path: '/' }];
+      }
+      return null;
+    });
+
+    const status = await waitForStatus(broker, (item) => item.extensions?.length === 2);
+    const response = await fetch(url(broker.port, '/api/browser-context-bridge/command'), {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer test-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        method: 'browserContext.cookies.getAll',
+        params: [{ url: 'https://example.com' }],
+        timeoutMs: 1000,
+      }),
+    });
+    const json = await response.json() as any;
+    unsupported.close();
+    compatible.close();
+
+    expect(status.extensionConnected).toBe(true);
+    expect(status.extension).toEqual({ product: 'Browser Context Bridge', version: '0.4.4' });
+    expect(response.status).toBe(200);
+    expect(json.ok).toBe(true);
+    expect(json.result).toEqual([
+      { name: 'sid', value: 'sample-session', domain: '.example.com', path: '/' },
+    ]);
+  });
+
+  test('prefers the newest Browser Context Bridge extension when multiple versions are connected', async () => {
+    const broker = await startTestBroker();
+    const calls: string[] = [];
+    const older = await connectMockExtension(broker, (message) => {
+      if (message.method === 'extension.initialized') {
+        return { product: 'Browser Context Bridge', extensionVersion: '0.4.5' };
+      }
+      if (message.method === 'browserContext.requests.configure') {
+        calls.push('0.4.5');
+        return { capturePayload: false };
+      }
+      return null;
+    });
+    const newer = await connectMockExtension(broker, (message) => {
+      if (message.method === 'extension.initialized') {
+        return { product: 'Browser Context Bridge', extensionVersion: '0.4.8' };
+      }
+      if (message.method === 'browserContext.requests.configure') {
+        calls.push('0.4.8');
+        return { capturePayload: true };
+      }
+      return null;
+    });
+
+    const status = await waitForStatus(broker, (item) => item.extensions?.length === 2);
+    const response = await fetch(url(broker.port, '/api/browser-context-bridge/command'), {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer test-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        method: 'browserContext.requests.configure',
+        params: [{ capturePayload: true }],
+        timeoutMs: 1000,
+      }),
+    });
+    const json = await response.json() as any;
+    older.close();
+    newer.close();
+
+    expect(status.extension).toEqual({ product: 'Browser Context Bridge', version: '0.4.8' });
+    expect(response.status).toBe(200);
+    expect(json.result).toEqual({ capturePayload: true });
+    expect(calls).toEqual(['0.4.8']);
   });
 
   test('rejects command forwarding when no extension is connected', async () => {

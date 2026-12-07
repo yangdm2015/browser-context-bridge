@@ -35,9 +35,10 @@ The bridge stores and returns sanitized summaries only:
 - page URL when the browser exposes it
 - request body keys when explicitly enabled
 - response status
+- small sanitized request/response JSON payloads only when payload capture is explicitly enabled
 
-It does not store cookies, full payloads, or response bodies. Header snapshots
-used by `browserContext.storage.readForUrl` are kept in memory only and filter
+It does not store cookies or arbitrary large payloads. Header snapshots used by
+`browserContext.storage.readForUrl` are kept in memory only and filter
 browser-managed headers such as `Cookie`, `Host`, and `User-Agent`.
 
 ## Permissions and Trust
@@ -81,8 +82,8 @@ External `connect` messages must include the paired `relayUrl`:
 
 Rollout compatibility: while the Chrome Web Store update is propagating, the
 extension also accepts the legacy local connect message without `relayUrl` and
-falls back to `ws://127.0.0.1:37181/extension`. Fresh installs still default to
-`Enable local bridge` off. Updates from pre-toggle versions keep the bridge
+falls back to `ws://127.0.0.1:37181/extension`. Fresh installs now default to
+`Enable local bridge` on. Updates from pre-toggle versions also keep the bridge
 enabled so existing local runtimes do not break during review and rollout.
 
 ## Shared Broker Contract

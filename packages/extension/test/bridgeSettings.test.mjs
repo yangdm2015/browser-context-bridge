@@ -52,13 +52,16 @@ test("persists local bridge enabled state and paired relay URL", async () => {
   });
 });
 
-test("keeps fresh installs disabled during settings initialization", async () => {
+test("enables local bridge for fresh installs during settings initialization", async () => {
   const storage = createStorage();
 
   const settings = await initializeBridgeSettingsForInstall(storage, { reason: "install" }, "ws://127.0.0.1:37181/extension");
 
-  assert.deepEqual(settings, { localBridgeEnabled: false, relayUrl: "" });
-  assert.equal(storage.data[BRIDGE_SETTINGS_KEYS.localBridgeEnabled], false);
+  assert.deepEqual(settings, {
+    localBridgeEnabled: true,
+    relayUrl: "ws://127.0.0.1:37181/extension",
+  });
+  assert.equal(storage.data[BRIDGE_SETTINGS_KEYS.localBridgeEnabled], true);
 });
 
 test("keeps updated legacy installs enabled during rollout initialization", async () => {

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   BROKER_RELAY_URL,
+  refreshBrokerRelayUrl,
   resolveBrokerRelayUrl,
 } from "../src/brokerRelay.mjs";
 
@@ -31,4 +32,20 @@ test("rejects non-local relay URLs", () => {
     () => resolveBrokerRelayUrl("ws://example.com:37181/extension?pairingToken=abc"),
     /relayUrl must be local/,
   );
+});
+
+test("refreshes a paired relay URL from the local broker pairing endpoint", async () => {
+  const calls = [];
+  const relayUrl = await refreshBrokerRelayUrl("ws://127.0.0.1:37181/extension?pairingToken=old", {
+    fetch: async (url) => {
+      calls.push(url);
+      return new Response(JSON.stringify({
+        ok: true,
+        relayUrl: "ws://127.0.0.1:37181/extension?pairingToken=new",
+      }));
+    },
+  });
+
+  assert.equal(relayUrl, "ws://127.0.0.1:37181/extension?pairingToken=new");
+  assert.deepEqual(calls, ["http://127.0.0.1:37181/api/browser-context-bridge/pairing"]);
 });

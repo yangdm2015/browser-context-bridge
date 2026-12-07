@@ -1,5 +1,8 @@
 const DEFAULT_MAX_ENTRIES = 500;
+const DEFAULT_SAFE_HINT_MAX_VALUE_BYTES = 10 * 1024;
 const CAPTURE_LEVELS = new Set(["metadata", "body-shape", "safe-hints"]);
+const LOCAL_BROKER_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const BROKER_PATH_PREFIX = "/api/browser-context-bridge/";
 
 export function defaultRequestConfig() {
   return {
@@ -12,6 +15,7 @@ export function defaultRequestConfig() {
     captureLevel: "metadata",
     captureRules: [],
     safeHintKeys: [],
+    safeHintMaxValueBytes: DEFAULT_SAFE_HINT_MAX_VALUE_BYTES,
     prune: { applyCurrentPolicy: false },
     capturePayload: false,
     captureHeaders: false,
@@ -31,8 +35,14 @@ export function normalizeRequestConfig(input = {}) {
     captureLevel: normalizeCaptureLevel(input.captureLevel, base.captureLevel),
     captureRules: normalizeCaptureRules(input.captureRules),
     safeHintKeys: normalizeSafeHintKeys(input.safeHintKeys),
+    safeHintMaxValueBytes: clampInt(
+      input.safeHintMaxValueBytes,
+      base.safeHintMaxValueBytes,
+      1,
+      64 * 1024,
+    ),
     prune: normalizePrune(input.prune),
-    capturePayload: false,
+    capturePayload: input.capturePayload === true,
     captureHeaders: false,
     maxEntries: clampInt(input.maxEntries, base.maxEntries, 1, 5000),
   };
@@ -40,10 +50,13 @@ export function normalizeRequestConfig(input = {}) {
 
 export function requestMatchesConfig(details, config) {
   if (!config.enabled || !details) return false;
+  if (isExtensionInitiated(details)) return false;
   const method = String(details.method || "").toUpperCase();
   if (!config.methods.includes(method)) return false;
   const url = safeUrl(details.url);
   if (!url) return false;
+  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+  if (isLocalBrokerUrl(url)) return false;
   const href = url.href.toLowerCase();
   if (config.excludeUrlPrefixes.some((prefix) => href.startsWith(prefix))) return false;
   const host = url.hostname.toLowerCase();
@@ -54,15 +67,36 @@ export function requestMatchesConfig(details, config) {
   return true;
 }
 
+export function isLocalBrokerUrl(urlOrString) {
+  const url = urlOrString instanceof URL ? urlOrString : safeUrl(urlOrString);
+  if (!url) return false;
+  const host = url.hostname.toLowerCase();
+  return LOCAL_BROKER_HOSTS.has(host) && url.pathname.toLowerCase().startsWith(BROKER_PATH_PREFIX);
+}
+
+export function isExtensionInitiated(details) {
+  if (!details || typeof details !== "object") return false;
+  for (const field of [details.initiator, details.originUrl, details.documentUrl]) {
+    if (typeof field !== "string" || !field) continue;
+    const lower = field.trim().toLowerCase();
+    if (lower.startsWith("chrome-extension://") || lower.startsWith("moz-extension://")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function resolveRequestCapture(details, config) {
   let level = normalizeCaptureLevel(config.captureLevel, "metadata");
   let safeHintKeys = Array.isArray(config.safeHintKeys) ? config.safeHintKeys : [];
+  let safeHintMaxValueBytes = config.safeHintMaxValueBytes;
   for (const rule of Array.isArray(config.captureRules) ? config.captureRules : []) {
     if (!requestMatchesRule(details, rule)) continue;
     level = rule.level || level;
     safeHintKeys = rule.safeHintKeys.length ? rule.safeHintKeys : safeHintKeys;
+    safeHintMaxValueBytes = rule.safeHintMaxValueBytes || safeHintMaxValueBytes;
   }
-  return { level, safeHintKeys };
+  return { level, safeHintKeys, safeHintMaxValueBytes };
 }
 
 function normalizeMethods(value, fallback) {
@@ -108,6 +142,7 @@ function normalizeCaptureRules(value) {
       },
       level: normalizeCaptureLevel(record.level, ""),
       safeHintKeys: normalizeSafeHintKeys(record.safeHintKeys),
+      safeHintMaxValueBytes: clampInt(record.safeHintMaxValueBytes, 0, 0, 64 * 1024),
     };
     return normalized.match.host && normalized.level ? normalized : null;
   }).filter(Boolean).slice(0, 100);

@@ -38,17 +38,23 @@ type PendingCommand = {
   timer: ReturnType<typeof setTimeout>;
 };
 
+type ExtensionConnection = {
+  socket: ExtensionSocket;
+  info?: Record<string, unknown>;
+  connectedAt: number;
+  unsupportedMethods: Set<string>;
+};
+
 export async function startBroker(options: BrokerOptions = {}): Promise<BrokerHandle> {
   const host = options.host || DEFAULT_BROKER_HOST;
   const requestedPort = options.port ?? DEFAULT_BROKER_PORT;
   const token = options.token || '';
   const pairingToken = options.pairingToken || randomBytes(32).toString('base64url');
-  const allowLegacyExtensionPairing = options.allowLegacyExtensionPairing !== false;
+  const allowLegacyExtensionPairing = options.allowLegacyExtensionPairing === true;
   const commandTimeoutMs = options.commandTimeoutMs ?? 5000;
-  let extensionSocket: ExtensionSocket | undefined;
   let nextId = 0;
-  let extensionInfo: Record<string, unknown> | undefined;
   const pending = new Map<number, PendingCommand>();
+  const extensions = new Map<ExtensionSocket, ExtensionConnection>();
 
   const server = Bun.serve<{ role: 'extension' }>({
     hostname: host,
@@ -60,9 +66,6 @@ export async function startBroker(options: BrokerOptions = {}): Promise<BrokerHa
         const isLegacyExtension = requestPairingToken === null && allowLegacyExtensionPairing;
         if (!isLegacyExtension && requestPairingToken !== pairingToken) {
           return textResponse('Unauthorized extension pairing', 401);
-        }
-        if (extensionSocket) {
-          return textResponse('Extension already connected', 409);
         }
         if (server.upgrade(request, { data: { role: 'extension' } })) return undefined;
         return textResponse('WebSocket upgrade failed', 400);
@@ -79,8 +82,9 @@ export async function startBroker(options: BrokerOptions = {}): Promise<BrokerHa
           pairingRequired: !allowLegacyExtensionPairing,
           pairingSupported: true,
           legacyExtensionAccepted: allowLegacyExtensionPairing,
-          extensionConnected: Boolean(extensionSocket),
-          extension: extensionInfo || null,
+          extensionConnected: extensions.size > 0,
+          extension: activeExtensionInfo(extensions) || null,
+          extensions: summarizeExtensions(extensions),
         });
       }
       if (request.method === 'GET' && url.pathname === PAIRING_PATH) {
@@ -98,11 +102,11 @@ export async function startBroker(options: BrokerOptions = {}): Promise<BrokerHa
       if (request.method === 'POST' && url.pathname === COMMAND_PATH) {
         return handleCommandRequest(request, {
           token,
-          extensionConnected: () => Boolean(extensionSocket),
-          send: (method, params, timeoutMs) => sendToExtension({
-            extensionSocket,
+          extensionConnected: () => extensions.size > 0,
+          send: (method, params, timeoutMs) => sendToExtensions({
+            extensions,
             pending,
-            nextId: ++nextId,
+            nextId: () => ++nextId,
             method,
             params,
             timeoutMs: timeoutMs ?? commandTimeoutMs,
@@ -113,7 +117,7 @@ export async function startBroker(options: BrokerOptions = {}): Promise<BrokerHa
     },
     websocket: {
       open(ws) {
-        extensionSocket = ws;
+        extensions.set(ws, { socket: ws, connectedAt: Date.now(), unsupportedMethods: new Set() });
         void sendToExtension({
           extensionSocket: ws,
           pending,
@@ -123,18 +127,16 @@ export async function startBroker(options: BrokerOptions = {}): Promise<BrokerHa
           timeoutMs: 1000,
         }).then((info) => {
           const normalized = normalizeExtensionInfo(info);
-          if (extensionSocket === ws && normalized) {
-            extensionInfo = { ...(extensionInfo || {}), ...normalized };
-          }
+          mergeExtensionInfo(extensions, ws, normalized);
         }).catch(() => {});
       },
-      message(_ws, raw) {
+      message(ws, raw) {
         handleExtensionMessage(String(raw), pending, (info) => {
-          extensionInfo = { ...(extensionInfo || {}), ...info };
+          mergeExtensionInfo(extensions, ws, info);
         });
       },
       close(ws) {
-        if (extensionSocket === ws) extensionSocket = undefined;
+        extensions.delete(ws);
       },
     },
   });
@@ -197,6 +199,35 @@ function isAuthorized(request: Request, token: string) {
   return !token || request.headers.get('authorization') === `Bearer ${token}`;
 }
 
+async function sendToExtensions(input: {
+  extensions: Map<ExtensionSocket, ExtensionConnection>;
+  pending: Map<number, PendingCommand>;
+  nextId: () => number;
+  method: string;
+  params: unknown[];
+  timeoutMs: number;
+}) {
+  let lastUnsupported: Error | undefined;
+  for (const extension of sortedExtensions(input.extensions)) {
+    if (extension.unsupportedMethods.has(input.method)) continue;
+    try {
+      return await sendToExtension({
+        extensionSocket: extension.socket,
+        pending: input.pending,
+        nextId: input.nextId(),
+        method: input.method,
+        params: input.params,
+        timeoutMs: input.timeoutMs,
+      });
+    } catch (error) {
+      if (!isUnsupportedCommandError(error, input.method)) throw error;
+      lastUnsupported = error instanceof Error ? error : new Error(String(error));
+      extension.unsupportedMethods.add(input.method);
+    }
+  }
+  throw lastUnsupported || new Error(`browser-context-bridge-no-compatible-extension: ${input.method}`);
+}
+
 function sendToExtension(input: {
   extensionSocket: ExtensionSocket | undefined;
   pending: Map<number, PendingCommand>;
@@ -225,7 +256,8 @@ function handleExtensionMessage(raw: string, pending: Map<number, PendingCommand
     return;
   }
   if (message?.method === 'ping' || message?.method === 'extension.initialized') {
-    setInfo({ product: 'Browser Context Bridge' });
+    const normalized = normalizeExtensionInfo(message.info || message.result || message.params?.[0]);
+    if (normalized) setInfo(normalized);
   }
   if (message?.id === undefined || message?.id === null) return;
   const callback = pending.get(Number(message.id));
@@ -234,6 +266,59 @@ function handleExtensionMessage(raw: string, pending: Map<number, PendingCommand
   clearTimeout(callback.timer);
   if (message.error) callback.reject(new Error(String(message.error)));
   else callback.resolve(message.result);
+}
+
+function mergeExtensionInfo(
+  extensions: Map<ExtensionSocket, ExtensionConnection>,
+  socket: ExtensionSocket,
+  info: Record<string, unknown> | undefined,
+) {
+  if (!info) return;
+  const extension = extensions.get(socket);
+  if (extension) extension.info = { ...(extension.info || {}), ...info };
+}
+
+function activeExtensionInfo(extensions: Map<ExtensionSocket, ExtensionConnection>) {
+  return sortedExtensions(extensions)[0]?.info;
+}
+
+function summarizeExtensions(extensions: Map<ExtensionSocket, ExtensionConnection>) {
+  return sortedExtensions(extensions).map((extension) => ({
+    ...extension.info,
+    connectedAt: new Date(extension.connectedAt).toISOString(),
+  }));
+}
+
+function sortedExtensions(extensions: Map<ExtensionSocket, ExtensionConnection>) {
+  return [...extensions.values()].sort((a, b) => (
+    extensionPriority(b) - extensionPriority(a)
+    || compareVersions(b.info?.version, a.info?.version)
+    || a.connectedAt - b.connectedAt
+  ));
+}
+
+function extensionPriority(extension: ExtensionConnection) {
+  return extension.info?.product === 'Browser Context Bridge' ? 1 : 0;
+}
+
+function compareVersions(left: unknown, right: unknown) {
+  const a = parseVersion(left);
+  const b = parseVersion(right);
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+    const diff = (a[index] || 0) - (b[index] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function parseVersion(value: unknown) {
+  if (typeof value !== 'string') return [];
+  return value.split('.').map((part) => Number.parseInt(part, 10)).filter((part) => Number.isFinite(part));
+}
+
+function isUnsupportedCommandError(error: unknown, method: string) {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes(method) && /unsupported|not supported|unknown command|command-not-supported/i.test(message);
 }
 
 function normalizeExtensionInfo(info: unknown) {

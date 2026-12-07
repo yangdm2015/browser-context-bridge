@@ -1,15 +1,26 @@
 import { createRequestMemory } from "./requestMemory.mjs";
-import { BROKER_RELAY_URL, resolveBrokerRelayUrl } from "./brokerRelay.mjs";
+import { STORAGE_KEY as REQUEST_RECORDS_KEY } from "./requestPersistence.mjs";
+import { ACTION_EVENTS_KEY, areActionConfigsEquivalent, createActionMemory } from "./actionMemory.mjs";
+import {
+  BROKER_RELAY_URL,
+  refreshBrokerRelayUrl,
+  relayUrlHasPairingToken,
+  resolveBrokerRelayUrl,
+} from "./brokerRelay.mjs";
 import { initializeBridgeSettingsForInstall, readBridgeSettings, writeBridgeSettings } from "./bridgeSettings.mjs";
 import { createStorageSnapshotReader } from "./storageSnapshot.mjs";
 
-const EXTENSION_VERSION = "0.4.4";
+const EXTENSION_VERSION = "0.4.10";
 const RECONNECT_BASE_MS = 1000;
 const RECONNECT_MAX_MS = 10000;
 const KEEPALIVE_INTERVAL_MS = 20000;
 const STORAGE_KEYS = {
   requestConfig: "browser-context-bridge-request-config",
 };
+const SESSION_STORAGE = chrome.storage?.session?.get && chrome.storage?.session?.set
+  ? chrome.storage.session
+  : null;
+const RUNTIME_STORAGE = SESSION_STORAGE || chrome.storage?.local;
 
 let socket = null;
 let relayUrl = "";
@@ -17,9 +28,16 @@ let localBridgeEnabled = false;
 let reconnectAttempt = 0;
 let reconnectTimer = null;
 let keepaliveTimer = null;
+let relayRefreshPromise = null;
 let lastMsgId = 0;
+let requestConfigExplicitlySet = false;
+let lastPersistedRequestConfigJson = null;
 const pendingCallbacks = new Map();
-const requestMemory = createRequestMemory({ storage: chrome.storage?.local });
+const requestMemory = createRequestMemory({ storage: RUNTIME_STORAGE });
+const actionMemory = createActionMemory({
+  configStorage: chrome.storage?.local,
+  eventsStorage: RUNTIME_STORAGE,
+});
 const storageSnapshotReader = createStorageSnapshotReader(chrome);
 
 hydrateState();
@@ -30,9 +48,15 @@ async function hydrateState() {
       chrome.storage.local.get([STORAGE_KEYS.requestConfig]),
       readBridgeSettings(chrome.storage?.local),
     ]);
-    if (stored[STORAGE_KEYS.requestConfig]) requestMemory.configure(stored[STORAGE_KEYS.requestConfig]);
+    if (stored[STORAGE_KEYS.requestConfig] && !requestConfigExplicitlySet) {
+      const normalized = requestMemory.configure(stored[STORAGE_KEYS.requestConfig]);
+      lastPersistedRequestConfigJson = JSON.stringify(normalized);
+    }
     localBridgeEnabled = bridgeSettings.localBridgeEnabled;
     relayUrl = bridgeSettings.relayUrl;
+    if (SESSION_STORAGE && chrome.storage?.local?.remove) {
+      void chrome.storage.local.remove([REQUEST_RECORDS_KEY, ACTION_EVENTS_KEY]).catch(() => {});
+    }
     if (localBridgeEnabled && relayUrl) connect(relayUrl);
   } catch (_) {}
 }
@@ -81,8 +105,36 @@ function scheduleReconnect() {
   reconnectAttempt = Math.min(reconnectAttempt + 1, 31);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    connect(relayUrl);
+    void refreshRelayUrlAndReconnect();
   }, delay);
+}
+
+async function refreshRelayUrlAndReconnect() {
+  if (!localBridgeEnabled || !relayUrl) return;
+  const nextRelayUrl = await refreshStoredRelayUrl();
+  connect(nextRelayUrl);
+}
+
+async function refreshStoredRelayUrl() {
+  if (!relayUrlHasPairingToken(relayUrl)) return relayUrl;
+  if (relayRefreshPromise) return relayRefreshPromise;
+  const previousRelayUrl = relayUrl;
+  relayRefreshPromise = refreshBrokerRelayUrl(relayUrl)
+    .then(async (nextRelayUrl) => {
+      relayUrl = nextRelayUrl;
+      if (nextRelayUrl !== previousRelayUrl) {
+        await writeBridgeSettings(chrome.storage?.local, { relayUrl: nextRelayUrl });
+      }
+      return nextRelayUrl;
+    })
+    .catch((error) => {
+      console.warn("[BrowserContextBridge] Pairing refresh failed:", error?.message || error);
+      return relayUrl;
+    })
+    .finally(() => {
+      relayRefreshPromise = null;
+    });
+  return relayRefreshPromise;
 }
 
 function startKeepalive() {
@@ -109,6 +161,21 @@ function closeSocket() {
     try { socket.close(); } catch (_) {}
   }
   socket = null;
+}
+
+function broadcastMessageToTabs(message) {
+  if (!chrome.tabs?.query || !chrome.tabs?.sendMessage) return;
+  void chrome.tabs.query({ url: ["http://*/*", "https://*/*"] }).then((tabs) => {
+    for (const tab of tabs || []) {
+      if (!Number.isInteger(tab?.id)) continue;
+      void chrome.tabs.sendMessage(tab.id, message).catch(() => {});
+    }
+  }).catch(() => {});
+}
+
+function isExtensionRequest(details) {
+  const initiator = typeof details?.initiator === "string" ? details.initiator.toLowerCase() : "";
+  return initiator.startsWith("chrome-extension://") || initiator.startsWith("moz-extension://");
 }
 
 async function onMessage(msg) {
@@ -167,8 +234,17 @@ async function executeCommand(method, params) {
     }
     case "browserContext.requests.configure": {
       const [config] = params;
+      requestConfigExplicitlySet = true;
       const normalized = requestMemory.configure(config || {});
-      await chrome.storage.local.set({ [STORAGE_KEYS.requestConfig]: normalized });
+      const nextJson = JSON.stringify(normalized);
+      if (nextJson !== lastPersistedRequestConfigJson) {
+        lastPersistedRequestConfigJson = nextJson;
+        await chrome.storage.local.set({ [STORAGE_KEYS.requestConfig]: normalized });
+        broadcastMessageToTabs({
+          type: "browser-context-bridge-request-config",
+          config: normalized,
+        });
+      }
       return normalized;
     }
     case "browserContext.requests.getRecent": {
@@ -180,6 +256,23 @@ async function executeCommand(method, params) {
       const changed = requestMemory.prune(options || {});
       if (changed) await requestMemory.flush();
       return { changed };
+    }
+    case "browserContext.actions.configure": {
+      const [config] = params;
+      await actionMemory.ready();
+      const previous = actionMemory.config;
+      const next = await actionMemory.configure(config || {});
+      if (!areActionConfigsEquivalent(previous, next)) {
+        broadcastMessageToTabs({
+          type: "browser-context-bridge-action-config",
+          config: next,
+        });
+      }
+      return next;
+    }
+    case "browserContext.actions.getRecent": {
+      const [query] = params;
+      return actionMemory.getRecent(query || {});
     }
     default:
       throw new Error("Unknown command: " + method);
@@ -201,7 +294,8 @@ function sanitizeCookies(cookies) {
 }
 
 chrome.webRequest.onBeforeRequest.addListener((details) => {
-  if (!localBridgeEnabled) return;
+  if (!localBridgeEnabled || !requestMemory.getConfig().enabled) return;
+  if (isExtensionRequest(details)) return;
   requestMemory.recordBeforeRequest(details, details.documentUrl || details.originUrl || details.initiator || null);
 }, { urls: ["<all_urls>"] }, ["requestBody"]);
 
@@ -211,21 +305,35 @@ chrome.webRequest.onBeforeSendHeaders.addListener((details) => {
 }, { urls: ["<all_urls>"] }, ["requestHeaders", "extraHeaders"]);
 
 chrome.webRequest.onCompleted.addListener((details) => {
-  if (!localBridgeEnabled) return;
+  if (!localBridgeEnabled || !requestMemory.getConfig().enabled) return;
   requestMemory.completeRequest(details.requestId, details.statusCode);
 }, { urls: ["<all_urls>"] });
 
 chrome.webRequest.onErrorOccurred.addListener((details) => {
-  if (!localBridgeEnabled) return;
+  if (!localBridgeEnabled || !requestMemory.getConfig().enabled) return;
   requestMemory.failRequest(details.requestId, details.error);
 }, { urls: ["<all_urls>"] });
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || message.type !== "browser-context-bridge-request-observed") return;
+  if (!localBridgeEnabled) {
+    sendResponse({ ok: false, reason: "local-bridge-disabled" });
+    return;
+  }
+  const result = requestMemory.observeCompletedRequest(message.record, {
+    tabId: sender?.tab?.id,
+    pageUrl: sender?.tab?.url || sender?.url || "",
+  });
+  sendResponse({ ok: Boolean(result) });
+});
 
 chrome.runtime.onMessageExternal.addListener((message, _sender, sendResponse) => {
   if (message && message.type === "connect") {
     try {
       const nextRelayUrl = resolveBrokerRelayUrl(message.relayUrl, { allowLegacyDefault: true });
+      const changed = nextRelayUrl !== relayUrl;
       relayUrl = nextRelayUrl;
-      void writeBridgeSettings(chrome.storage?.local, { relayUrl: nextRelayUrl });
+      if (changed) void writeBridgeSettings(chrome.storage?.local, { relayUrl: nextRelayUrl });
       if (!localBridgeEnabled) {
         sendResponse({ ok: false, error: "local bridge is disabled", relayUrl: nextRelayUrl });
         return true;
@@ -236,6 +344,21 @@ chrome.runtime.onMessageExternal.addListener((message, _sender, sendResponse) =>
       sendResponse({ ok: false, error: error?.message || String(error) });
     }
   }
+  return true;
+});
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || message.type !== "browser-context-bridge-action") return;
+  if (!localBridgeEnabled) {
+    sendResponse({ ok: false, reason: "local-bridge-disabled" });
+    return;
+  }
+  void actionMemory.record(message.event, {
+    tabId: sender?.tab?.id,
+    // sender.url is the sending document (still the old page during a
+    // cross-site navigation); the tab URL may already point elsewhere.
+    tabUrl: sender?.url || sender?.tab?.url || "",
+  }).then((event) => sendResponse({ ok: Boolean(event) }), () => sendResponse({ ok: false }));
   return true;
 });
 
@@ -286,7 +409,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = null;
     reconnectAttempt = 0;
-    connect(relayUrl);
+    void refreshRelayUrlAndReconnect();
   }
 });
 

@@ -1,7 +1,18 @@
 import { normalizeRequestConfig, requestMatchesConfig, resolveRequestCapture } from "./requestConfig.mjs";
+import {
+  applyObservedResponse,
+  createObservedRecord,
+  findMatchingRecord,
+  normalizeObservedRequest,
+} from "./requestObserved.mjs";
 import { createRequestPersistence } from "./requestPersistence.mjs";
 import { extractRequestBodyKeys } from "./requestBodyKeys.mjs";
 import { extractRequestBodyShape, extractSafeRequestHints } from "./requestBodySummary.mjs";
+import {
+  extractPayloadKeys,
+  extractSmallRequestPayload,
+  extractSmallResponsePayload,
+} from "./requestPayload.mjs";
 
 const DEFAULT_MAX_RESULTS = 100;
 const MAX_ERROR_LENGTH = 200;
@@ -11,13 +22,26 @@ export function createRequestMemory(options = {}) {
   let maxEntries = clampInt(options.maxEntries, config.maxEntries, 1, 5000);
   const ttlMs = normalizeTtlMs(options.ttlMs);
   const now = typeof options.now === "function" ? options.now : () => Date.now();
-  const persistence = createRequestPersistence(options.storage);
+  const persistence = createRequestPersistence(options.storage, {
+    key: options.storageKey,
+    flushDelayMs: options.flushDelayMs,
+    maxWaitMs: options.maxWaitMs,
+    maxRecordBytes: options.maxRecordBytes,
+    maxTotalBytes: options.maxTotalBytes,
+  });
   const records = [];
   const active = new Map();
   let generatedId = 0;
+  let hydrated = false;
+  let pendingPersistBeforeHydrate = false;
   const readyPromise = persistence.load().then((storedRecords) => {
     mergeRecords(storedRecords);
-    if (prune()) void persist();
+    hydrated = true;
+    const pruned = prune();
+    if (pruned || pendingPersistBeforeHydrate) {
+      pendingPersistBeforeHydrate = false;
+      void persist();
+    }
   });
 
   function configure(nextConfig = {}) {
@@ -50,9 +74,18 @@ export function createRequestMemory(options = {}) {
         ? extractRequestBodyShape(details.requestBody)
         : [],
       safeHints: capture.level === "safe-hints"
-        ? extractSafeRequestHints(details.requestBody, capture.safeHintKeys)
+        ? extractSafeRequestHints(details.requestBody, capture.safeHintKeys, {
+          maxValueBytes: capture.safeHintMaxValueBytes,
+        })
         : {},
+      requestBody: config.capturePayload
+        ? extractSmallRequestPayload(details.requestBody, {
+          maxValueBytes: capture.safeHintMaxValueBytes,
+        })
+        : undefined,
       responseStatus: undefined,
+      responseBodyKeys: [],
+      responseBody: undefined,
       errorText: undefined,
       type: safeString(details.type) || undefined,
     };
@@ -78,6 +111,28 @@ export function createRequestMemory(options = {}) {
     if (!record) return null;
     record.errorText = safeString(errorText).slice(0, MAX_ERROR_LENGTH) || undefined;
     active.delete(record.requestId);
+    void persist();
+    return publicRecord(record);
+  }
+
+  function observeCompletedRequest(details, context = {}) {
+    if (!config.capturePayload || !requestMatchesConfig({
+      method: details?.method,
+      url: details?.requestUrl || details?.url,
+      initiator: context?.pageUrl,
+    }, config)) {
+      return null;
+    }
+    const observed = normalizeObservedRequest(details, context, now());
+    if (!observed) return null;
+    const responseBodyKeys = extractPayloadKeys(observed.responseBody);
+    const responseBody = extractSmallResponsePayload(observed.responseBody);
+    if (responseBody === undefined && responseBodyKeys.length === 0) return null;
+    const record = findMatchingRecord(records, observed) || createObservedRecord(`observed-${++generatedId}`, observed);
+    const isNew = !records.includes(record);
+    applyObservedResponse(record, observed, responseBodyKeys, responseBody);
+    if (isNew) records.push(record);
+    prune();
     void persist();
     return publicRecord(record);
   }
@@ -129,6 +184,10 @@ export function createRequestMemory(options = {}) {
   }
 
   function persist() {
+    if (!hydrated) {
+      pendingPersistBeforeHydrate = true;
+      return readyPromise;
+    }
     return persistence.save(records, maxEntries);
   }
 
@@ -138,6 +197,7 @@ export function createRequestMemory(options = {}) {
     recordBeforeRequest,
     completeRequest,
     failRequest,
+    observeCompletedRequest,
     getRecent,
     prune,
     ready: () => readyPromise,
@@ -159,7 +219,10 @@ function publicRecord(record) {
   };
   if (Array.isArray(record.bodyShape) && record.bodyShape.length > 0) out.bodyShape = [...record.bodyShape];
   if (record.safeHints && Object.keys(record.safeHints).length > 0) out.safeHints = { ...record.safeHints };
+  if (record.requestBody !== undefined) out.requestBody = record.requestBody;
   if (record.responseStatus !== undefined) out.responseStatus = record.responseStatus;
+  if (Array.isArray(record.responseBodyKeys)) out.responseBodyKeys = [...record.responseBodyKeys];
+  if (record.responseBody !== undefined) out.responseBody = record.responseBody;
   if (record.errorText) out.errorText = record.errorText;
   if (record.type) out.type = record.type;
   return out;

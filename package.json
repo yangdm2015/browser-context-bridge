@@ -1,6 +1,6 @@
 {
   "name": "browser-context-bridge-monorepo",
-  "version": "0.4.4",
+  "version": "0.4.10",
   "private": true,
   "description": "Monorepo for the Browser Context Bridge extension and localhost broker.",
   "type": "module",

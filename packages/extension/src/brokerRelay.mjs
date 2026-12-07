@@ -1,4 +1,5 @@
 const BROKER_RELAY_URL = "ws://127.0.0.1:37181/extension";
+const BROKER_PAIRING_PATH = "/api/browser-context-bridge/pairing";
 
 function resolveBrokerRelayUrl(relayUrl, options = {}) {
   if (typeof relayUrl !== "string" || !relayUrl) {
@@ -18,4 +19,33 @@ function resolveBrokerRelayUrl(relayUrl, options = {}) {
   return parsed.toString();
 }
 
-export { BROKER_RELAY_URL, resolveBrokerRelayUrl };
+async function refreshBrokerRelayUrl(relayUrl, options = {}) {
+  const fetchImpl = options.fetch || fetch;
+  const response = await fetchImpl(resolveBrokerPairingUrl(relayUrl), { cache: "no-store" });
+  if (!response.ok) throw new Error(`broker pairing failed: ${response.status}`);
+  const body = await response.json();
+  if (typeof body?.relayUrl !== "string") throw new Error("broker pairing response missing relayUrl");
+  return resolveBrokerRelayUrl(body.relayUrl);
+}
+
+function relayUrlHasPairingToken(relayUrl) {
+  try {
+    const parsed = new URL(resolveBrokerRelayUrl(relayUrl, { allowLegacyDefault: true }));
+    return Boolean(parsed.searchParams.get("pairingToken"));
+  } catch {
+    return false;
+  }
+}
+
+function resolveBrokerPairingUrl(relayUrl) {
+  const parsed = new URL(resolveBrokerRelayUrl(relayUrl, { allowLegacyDefault: true }));
+  return `http://${parsed.hostname}:${parsed.port || "37181"}${BROKER_PAIRING_PATH}`;
+}
+
+export {
+  BROKER_RELAY_URL,
+  refreshBrokerRelayUrl,
+  relayUrlHasPairingToken,
+  resolveBrokerPairingUrl,
+  resolveBrokerRelayUrl,
+};
